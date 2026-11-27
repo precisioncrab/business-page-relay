@@ -114,7 +114,6 @@ async def poll_once(
                 source_failed,
             )
 
-
     return PollSummary(
         pages=pages,
         new=new,
