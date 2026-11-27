@@ -1,10 +1,18 @@
-"""Routes deliver Events to a chat app. Protocols only for now."""
+"""Routes deliver Events to a chat app."""
 
 from __future__ import annotations
 
 from typing import Protocol
 
 from business_page_relay.events import Event
+
+
+class RouteError(Exception):
+    """A send failed.
+
+    The message names the route and the HTTP status or error kind, never the
+    destination secret (a webhook URL contains its token).
+    """
 
 
 class Route(Protocol):
@@ -21,4 +29,4 @@ class Route(Protocol):
         ...
 
 
-__all__ = ["Route"]
+__all__ = ["Route", "RouteError"]
