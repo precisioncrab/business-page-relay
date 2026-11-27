@@ -1,0 +1,18 @@
+# Example config. Copy to relay.yaml (next to the compose file, mounted at
+# /data/relay.yaml) and edit. Secrets are never written here: each one is the
+# name of an environment variable, set in .env on the host.
+
+graph_api_version: v26.0
+poll_interval_seconds: 60          # 30 to 3600
+pages:
+  - id: "100000000000001"          # the Page ID, a string of digits
+    name: Example Farm
+    token_env: PAGE_TOKEN_EXAMPLE_FARM
+    sources: [messenger]   # messenger, comments, instagram_dm, instagram_comments
+    routes: [discord_farm]
+routes:
+  discord_farm:
+    type: discord                  # discord, telegram, xmpp, matrix
+    webhook_env: DISCORD_WEBHOOK_FARM
+alerts:
+  routes: [discord_farm]
