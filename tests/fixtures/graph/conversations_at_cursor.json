@@ -1,0 +1,19 @@
+{
+  "data": [
+    {
+      "id": "t_100000000000010",
+      "updated_time": "2026-11-27T09:00:00+0000",
+      "messages": {
+        "data": [
+          {
+            "id": "m_100000000000020",
+            "created_time": "2026-11-27T09:00:00+0000",
+            "from": {"id": "100000000000004", "name": "Test Customer"},
+            "message": "Do you have eggs?"
+          }
+        ]
+      }
+    }
+  ],
+  "paging": {"cursors": {"before": "QVFI1", "after": "QVFI4"}}
+}
