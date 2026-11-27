@@ -78,6 +78,9 @@ It prints one line per check, `OK  ...` or `FAIL ...`:
 - every Page names at least one source and one route;
 - every environment variable named in the YAML is set and not empty.
 
+Secrets are read from the environment and from `.env` in the current folder;
+a real environment variable wins over the file.
+
 It exits 0 when everything is OK, 1 when a check fails, and 2 when the YAML
 cannot be read or does not validate. It reports "set" or "missing" per variable
 and never prints a secret.

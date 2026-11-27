@@ -158,3 +158,28 @@ def test_unknown_route_type_fails(tmp_path: Path) -> None:
     text = RELAY_YAML.replace("type: discord", "type: carrier-pigeon")
     with pytest.raises(ConfigError, match="carrier-pigeon"):
         load(tmp_path, text)
+
+
+def test_unquoted_page_id_is_accepted(tmp_path: Path) -> None:
+    text = RELAY_YAML.replace('id: "100000000000001"', "id: 100000000000001")
+    config = load(tmp_path, text)
+
+    assert config.pages[0].id == "100000000000001"
+
+
+def test_load_environ_reads_env_file_and_env_wins(tmp_path: Path) -> None:
+    from business_page_relay.config import load_environ
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("FROM_FILE=file\nBOTH=file\n", encoding="utf-8")
+
+    merged = load_environ({"BOTH": "env"}, env_file)
+
+    assert merged["FROM_FILE"] == "file"
+    assert merged["BOTH"] == "env"
+
+
+def test_load_environ_without_env_file(tmp_path: Path) -> None:
+    from business_page_relay.config import load_environ
+
+    assert load_environ({"A": "1"}, tmp_path / "missing.env") == {"A": "1"}

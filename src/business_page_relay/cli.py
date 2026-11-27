@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-import os
 import sys
 from collections.abc import Sequence
 
@@ -17,6 +16,7 @@ from business_page_relay.config import (
     check_config,
     describe_validation_error,
     load_config,
+    load_environ,
 )
 
 
@@ -64,7 +64,7 @@ def _check_config(settings: Settings) -> int:
         print(f"FAIL {exc}", file=sys.stderr)
         return 2
 
-    results = check_config(config, os.environ)
+    results = check_config(config, load_environ())
     for result in results:
         print(f"{'OK  ' if result.ok else 'FAIL '}{result.message}")
     return 0 if all(result.ok for result in results) else 1

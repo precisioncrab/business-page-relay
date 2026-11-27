@@ -41,6 +41,8 @@ def config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("RELAY_DB_PATH", str(tmp_path / "relay.db"))
     for name in ("PAGE_TOKEN_EXAMPLE_FARM", "DISCORD_WEBHOOK_FARM"):
         monkeypatch.delenv(name, raising=False)
+    # Run in tmp_path so a real .env in the working folder is never read.
+    monkeypatch.chdir(tmp_path)
     return path
 
 
@@ -111,3 +113,18 @@ def test_run_prints_placeholder(
 ) -> None:
     assert cli.main(["run"]) == 0
     assert "no sources implemented yet" in capsys.readouterr().out
+
+
+def test_check_config_sees_secrets_in_env_file(
+    config_file: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / ".env").write_text(
+        "PAGE_TOKEN_EXAMPLE_FARM=page-token\n"
+        "DISCORD_WEBHOOK_FARM=https://discord.example/hook\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert cli.main(["check-config"]) == 0

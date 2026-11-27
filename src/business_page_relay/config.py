@@ -13,12 +13,14 @@ holds each one, so the YAML can be shared and reviewed safely.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, Union
 
 import yaml
+from dotenv import dotenv_values
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -37,13 +39,15 @@ SOURCE_NAMES: tuple[str, ...] = (
 
 SourceName = Literal["messenger", "comments", "instagram_dm", "instagram_comments"]
 
+ENV_FILE = ".env"
+
 
 class Settings(BaseSettings):
     """Process settings, read from the environment with the ``RELAY_`` prefix."""
 
     model_config = SettingsConfigDict(
         env_prefix="RELAY_",
-        env_file=".env",
+        env_file=ENV_FILE,
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -130,6 +134,14 @@ class Page(BaseModel):
     sources: list[SourceName]
     routes: list[str]
 
+    @field_validator("id", mode="before")
+    @classmethod
+    def _id_from_int(cls, value: Any) -> Any:
+        # An unquoted all-digit id in YAML loads as an int; accept it.
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        return value
+
     @field_validator("id")
     @classmethod
     def _digits_only(cls, value: str) -> str:
@@ -163,6 +175,23 @@ class RelayConfig(BaseModel):
     pages: list[Page]
     routes: dict[str, RouteConfig]
     alerts: Alerts = Field(default_factory=Alerts)
+
+
+def load_environ(
+    environ: Mapping[str, str] | None = None, env_file: str | Path = ENV_FILE
+) -> dict[str, str]:
+    """The environment plus the ``.env`` file, so secrets kept there are seen.
+
+    Real environment variables win over the file, the same order
+    :class:`Settings` uses.
+    """
+    merged: dict[str, str] = {}
+    path = Path(env_file)
+    if path.is_file():
+        values = dotenv_values(path, encoding="utf-8")
+        merged.update({k: v for k, v in values.items() if v is not None})
+    merged.update(os.environ if environ is None else environ)
+    return merged
 
 
 class ConfigError(Exception):
