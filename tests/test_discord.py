@@ -373,3 +373,46 @@ def test_alert_uses_the_relay_username() -> None:
     assert payload["username"] == "Page Relay"
     assert payload["allowed_mentions"] == {"parse": []}
 
+
+
+# Review additions (Claude, R3 review).
+
+
+def test_webhook_url_with_a_query_keeps_it_and_adds_wait() -> None:
+    """A forum-thread webhook URL already has ?thread_id=; both must survive."""
+    recorder = Recorder([httpx.Response(204)])
+    client = httpx.AsyncClient(transport=httpx.MockTransport(recorder))
+    webhook = DiscordWebhook("discord_farm", f"{WEBHOOK_URL}?thread_id=7", client)
+
+    asyncio.run(webhook.send(make_event()))
+
+    url = recorder.requests[0].url
+    assert url.params["thread_id"] == "7"
+    assert url.params["wait"] == "true"
+    assert url.path.endswith("/SECRET-TOKEN")
+
+
+def test_page_name_with_clyde_uses_the_generic_username() -> None:
+    recorder = Recorder([httpx.Response(204)])
+    webhook = webhook_for(recorder, [])
+
+    asyncio.run(webhook.send(make_event(page_name="Clyde Creek Farm")))
+
+    assert json.loads(recorder.requests[0].content)["username"] == "Page Relay"
+
+
+def test_emoji_text_fits_when_counted_as_utf16() -> None:
+    """Emoji count twice in UTF-16; the message must fit that count too."""
+    from business_page_relay.routes.discord import discord_len
+
+    message = format_event(make_event(text="\U0001f95a" * 1500))
+
+    assert discord_len(message) <= 2000
+    assert message.endswith(INBOX_LINE)
+    assert CUT_SUFFIX in message
+
+
+def test_emoji_alert_fits_when_counted_as_utf16() -> None:
+    from business_page_relay.routes.discord import discord_len
+
+    assert discord_len(format_alert("\U0001f95a" * 1500)) <= 2000

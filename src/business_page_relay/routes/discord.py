@@ -23,6 +23,8 @@ RETRY_AFTER_FALLBACK = 1.0
 SENDER_LIMIT = 100
 USERNAME_LIMIT = 80
 ALERT_USERNAME = "Page Relay"
+# Discord rejects webhook usernames containing these.
+_RESERVED_NAMES = ("discord", "clyde")
 ALERT_HEADER = "**Business Page Relay** · alert"
 CUT_MARKER = " … (cut, open the inbox for the rest)"
 
@@ -62,6 +64,15 @@ def escape_markdown(text: str) -> str:
         return "\\" + match.group(2)
 
     return _MARKDOWN_RE.sub(replace, text)
+
+
+def discord_len(text: str) -> int:
+    """Length as Discord may count it: UTF-16 code units.
+
+    An emoji outside the Basic Multilingual Plane counts as two. Measuring this
+    way is never shorter than ``len()``, so the 2000 limit holds either way.
+    """
+    return len(text.encode("utf-16-le")) // 2
 
 
 def _source_label(source: str) -> str:
@@ -105,9 +116,9 @@ def _escape_prefix(raw: str, budget: int) -> str:
     candidate = raw
     while True:
         escaped = escape_markdown(candidate)
-        if len(escaped) <= budget:
+        if discord_len(escaped) <= budget:
             return escaped
-        overflow = len(escaped) - budget
+        overflow = discord_len(escaped) - budget
         candidate = candidate[: max(0, len(candidate) - overflow)]
 
 
@@ -129,7 +140,7 @@ def _drop_attachment_lines(
     while True:
         extra = [f"+{dropped} more attachments"] if dropped else []
         message = compose(body, [*kept, *extra])
-        if len(message) <= DISCORD_LIMIT or not kept:
+        if discord_len(message) <= DISCORD_LIMIT or not kept:
             return message
         kept.pop()
         dropped += 1
@@ -153,16 +164,16 @@ def format_event(event: Event) -> str:
         return "\n".join([header, sender + body_text, *lines, footer])
 
     message = compose(body, attachment_lines)
-    if len(message) <= DISCORD_LIMIT:
+    if discord_len(message) <= DISCORD_LIMIT:
         return message
 
     if raw_text is not None:
         # Cut the customer's text first; lines 1 and 4 always stay whole.
-        fixed = len(compose("", attachment_lines))
-        budget = DISCORD_LIMIT - fixed - len(CUT_MARKER)
+        fixed = discord_len(compose("", attachment_lines))
+        budget = DISCORD_LIMIT - fixed - discord_len(CUT_MARKER)
         body = _marker_body(raw_text, budget)
         message = compose(body, attachment_lines)
-        if len(message) <= DISCORD_LIMIT:
+        if discord_len(message) <= DISCORD_LIMIT:
             return message
 
     return _drop_attachment_lines(compose, body, attachment_lines)
@@ -172,16 +183,19 @@ def format_alert(text: str) -> str:
     """One health alert as one Discord message, cut the same way as events."""
     escaped = escape_markdown(text)
     message = f"{ALERT_HEADER}\n{escaped}"
-    if len(message) <= DISCORD_LIMIT:
+    if discord_len(message) <= DISCORD_LIMIT:
         return message
-    budget = DISCORD_LIMIT - len(ALERT_HEADER) - 1 - len(CUT_MARKER)
+    budget = (
+        DISCORD_LIMIT - discord_len(ALERT_HEADER) - 1 - discord_len(CUT_MARKER)
+    )
     return f"{ALERT_HEADER}\n{_marker_body(text, budget)}"
 
 
 def _username_for(page_name: str) -> str:
     """Discord's webhook username: the Page name, within Discord's rules."""
     candidate = page_name[:USERNAME_LIMIT]
-    if not candidate.strip() or "discord" in candidate.lower():
+    lowered = candidate.lower()
+    if not candidate.strip() or any(word in lowered for word in _RESERVED_NAMES):
         return ALERT_USERNAME
     return candidate
 
@@ -242,13 +256,17 @@ class DiscordWebhook:
             # Customer text may contain @everyone or @here; never let it ping.
             "allowed_mentions": {"parse": []},
         }
-        url = f"{self._webhook_url}?wait=true"
+        # Merge, not "?wait=true" glued on: a webhook URL may already carry a
+        # query, for example ?thread_id= for a forum thread.
+        url = httpx.URL(self._webhook_url).copy_merge_params({"wait": "true"})
 
         for attempt in range(1, self._max_attempts + 1):
             last = attempt == self._max_attempts
             try:
                 response = await self._client.post(
-                    url, json=payload, timeout=REQUEST_TIMEOUT
+                    url,
+                    json=payload,
+                    timeout=REQUEST_TIMEOUT,
                 )
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 # The request never reached Discord, so a retry cannot double post.
@@ -301,5 +319,11 @@ class DiscordWebhook:
         raise RouteError(f"route {self.name!r}: out of attempts") from None
 
 
-__all__ = ["DiscordWebhook", "escape_markdown", "format_alert", "format_event"]
+__all__ = [
+    "DiscordWebhook",
+    "discord_len",
+    "escape_markdown",
+    "format_alert",
+    "format_event",
+]
 
