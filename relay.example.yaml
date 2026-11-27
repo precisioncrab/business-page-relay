@@ -1,5 +1,5 @@
-# Example config. Copy to relay.yaml (next to the compose file, mounted at
-# /data/relay.yaml) and edit. Secrets are never written here: each one is the
+# Example config. Copy to data/relay.yaml, which docker-compose.yml mounts at
+# /data/relay.yaml, and edit. Secrets are never written here: each one is the
 # name of an environment variable, set in .env on the host.
 
 graph_api_version: v26.0

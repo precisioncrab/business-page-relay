@@ -24,6 +24,18 @@ CREATE TABLE IF NOT EXISTS cursors (
     value TEXT NOT NULL,
     PRIMARY KEY (page_id, source)
 );
+CREATE TABLE IF NOT EXISTS failures (
+    key TEXT NOT NULL,
+    route TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    first_failed_at TEXT NOT NULL,
+    PRIMARY KEY (key, route)
+);
+CREATE TABLE IF NOT EXISTS alerts (
+    name TEXT NOT NULL PRIMARY KEY,
+    since TEXT NOT NULL,
+    sent INTEGER NOT NULL
+);
 """
 
 
@@ -79,7 +91,10 @@ class SeenStore:
             )
 
     def prune(self, older_than_days: int = 90) -> int:
-        """Delete delivery rows older than that many days; return how many went.
+        """Delete rows older than that many days; return how many went.
+
+        Both delivery rows and failure counters are pruned, so a message that
+        failed long ago starts its count again if Meta ever sends it back.
 
         Timestamps are always written as UTC ISO 8601 by this store, so string
         order is time order and SQL can do the comparison.
@@ -91,7 +106,84 @@ class SeenStore:
             cursor = self._db.execute(
                 "DELETE FROM deliveries WHERE delivered_at < ?", (cutoff,)
             )
-        return cursor.rowcount
+            removed = cursor.rowcount
+            cursor = self._db.execute(
+                "DELETE FROM failures WHERE first_failed_at < ?", (cutoff,)
+            )
+            removed += cursor.rowcount
+        return removed
+
+    def record_failure(self, key: str, route: str) -> int:
+        """Add one failure for this event and route; return the new count.
+
+        The first failure of a run sets ``first_failed_at``; later ones keep it.
+        """
+        with self._db:
+            self._db.execute(
+                "INSERT INTO failures (key, route, count, first_failed_at)"
+                " VALUES (?, ?, 1, ?)"
+                " ON CONFLICT(key, route) DO UPDATE SET count = failures.count + 1",
+                (key, route, _utc_now_iso()),
+            )
+            row = self._db.execute(
+                "SELECT count FROM failures WHERE key = ? AND route = ?",
+                (key, route),
+            ).fetchone()
+        return int(row[0])
+
+    def clear_failure(self, key: str, route: str) -> None:
+        """Forget the failures of this event and route, after a success."""
+        with self._db:
+            self._db.execute(
+                "DELETE FROM failures WHERE key = ? AND route = ?", (key, route)
+            )
+
+    def open_problem(self, name: str) -> datetime:
+        """Note that a problem is open; return when it started.
+
+        Calling this again keeps the first ``since``, so the grace period is
+        measured from the first failure, not from the last one.
+        """
+        with self._db:
+            self._db.execute(
+                "INSERT OR IGNORE INTO alerts (name, since, sent) VALUES (?, ?, 0)",
+                (name, _utc_now_iso()),
+            )
+            row = self._db.execute(
+                "SELECT since FROM alerts WHERE name = ?", (name,)
+            ).fetchone()
+        return datetime.fromisoformat(row[0])
+
+    def mark_alert_sent(self, name: str) -> None:
+        """Remember that an alert for this problem reached a route."""
+        with self._db:
+            self._db.execute(
+                "UPDATE alerts SET sent = 1 WHERE name = ?", (name,)
+            )
+
+    def problem(self, name: str) -> tuple[datetime, bool] | None:
+        """``(since, alert sent)`` for an open problem, or None if there is none."""
+        row = self._db.execute(
+            "SELECT since, sent FROM alerts WHERE name = ?", (name,)
+        ).fetchone()
+        if row is None:
+            return None
+        return datetime.fromisoformat(row[0]), bool(row[1])
+
+    def close_problem(self, name: str) -> bool:
+        """Clear a problem; True when an alert had been sent for it.
+
+        The caller sends a "works again" note in that case, so it never does
+        for a problem nobody heard about.
+        """
+        row = self._db.execute(
+            "SELECT sent FROM alerts WHERE name = ?", (name,)
+        ).fetchone()
+        if row is None:
+            return False
+        with self._db:
+            self._db.execute("DELETE FROM alerts WHERE name = ?", (name,))
+        return bool(row[0])
 
     def close(self) -> None:
         if self._conn is not None:

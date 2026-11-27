@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import textwrap
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -271,12 +272,65 @@ def test_once_with_a_missing_secret_exits_two_without_requests(
     assert requests == []
 
 
-def test_run_prints_placeholder(
+def test_run_with_a_missing_secret_exits_one_without_requests(
+    config_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Test 23: a broken container fails loudly before the loop starts."""
+    monkeypatch.setenv("PAGE_TOKEN_EXAMPLE_FARM", "page-token")
+    requests = install_transport(monkeypatch, json_ok(TWO_NEW))
+
+    assert cli.main(["run"]) == 1
+
+    err = capsys.readouterr().err
+    assert "FAIL" in err
+    assert "DISCORD_WEBHOOK_FARM" in err
+    assert requests == []
+
+
+def test_health_exits_zero_with_a_fresh_heartbeat(
+    config_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Test 24: a heartbeat from this moment is fine."""
+    stamp = datetime.now(timezone.utc).isoformat()
+    (tmp_path / "heartbeat").write_text(stamp, encoding="utf-8")
+
+    assert cli.main(["health"]) == 0
+
+    out = capsys.readouterr().out
+    assert "OK" in out
+    assert "heartbeat" in out
+
+
+def test_health_exits_one_with_an_old_heartbeat(
+    config_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Test 24: older than 3 * 60 + 60 seconds is stale."""
+    stamp = (datetime.now(timezone.utc) - timedelta(seconds=241)).isoformat()
+    (tmp_path / "heartbeat").write_text(stamp, encoding="utf-8")
+
+    assert cli.main(["health"]) == 1
+
+    err = capsys.readouterr().err
+    assert "FAIL" in err
+    assert "240s" in err
+
+
+def test_health_exits_one_without_a_heartbeat(
     config_file: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert cli.main(["run"]) == 0
-    assert "no sources implemented yet" in capsys.readouterr().out
+    """Test 24: no heartbeat file at all means the loop never started."""
+    assert cli.main(["health"]) == 1
+
+    err = capsys.readouterr().err
+    assert "FAIL" in err
+    assert "heartbeat" in err
 
 
 def test_check_config_sees_secrets_in_env_file(

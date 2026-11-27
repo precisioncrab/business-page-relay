@@ -7,7 +7,7 @@ gets it again, and one broken route never blocks the others.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 import httpx
@@ -15,10 +15,15 @@ import httpx
 from business_page_relay.config import ConfigError, DiscordRoute, Page, RelayConfig
 from business_page_relay.events import Event
 from business_page_relay.routes import Route, RouteError
-from business_page_relay.routes.discord import DiscordWebhook
+from business_page_relay.routes.discord import SOURCE_LABELS, DiscordWebhook
 from business_page_relay.store import SeenStore
 
 logger = logging.getLogger(__name__)
+
+# How many times a route may refuse one message before it is skipped for good.
+GIVE_UP_AFTER = 3
+
+Alert = Callable[[str], Awaitable[None]]
 
 
 def build_routes(
@@ -64,20 +69,47 @@ class DeliveryResult:
 
     sent: tuple[str, ...]  # route names sent this time
     skipped: tuple[str, ...]  # already delivered before
-    failed: tuple[str, ...]  # raised RouteError
+    failed: tuple[str, ...]  # raised RouteError, retried next pass
+    given_up: tuple[str, ...] = ()  # refused for good and marked as seen
+    errors: tuple[RouteError, ...] = ()  # one per failed name, in order
+
+
+def _source_label(source: str) -> str:
+    """The words the route uses for a source, for alert texts."""
+    return SOURCE_LABELS.get(source, source)
+
+
+def _give_up_text(event: Event, route_name: str) -> str:
+    """The alert for a message Discord refused for good.
+
+    It names the Page and the route only: never the customer, never the text.
+    """
+    return (
+        f"A {_source_label(event.source)} message to page '{event.page_name}'"
+        f" could not be posted to route '{route_name}' and was skipped"
+        f" (Discord refused it {GIVE_UP_AFTER} times)."
+        f" Read it in the inbox: {event.link}"
+    )
 
 
 async def deliver(
-    event: Event, routes: Sequence[Route], store: SeenStore
+    event: Event,
+    routes: Sequence[Route],
+    store: SeenStore,
+    alert: Alert | None = None,
 ) -> DeliveryResult:
     """Send one Event to each route that has not had it yet.
 
     A successful route is marked at once, so later failures elsewhere never
-    cause it to resend.
+    cause it to resend. A route that keeps refusing a message for a reason the
+    message cannot fix is given up on, so one poison message never blocks the
+    cursor forever.
     """
     sent: list[str] = []
     skipped: list[str] = []
     failed: list[str] = []
+    given_up: list[str] = []
+    errors: list[RouteError] = []
 
     for route in routes:
         if store.delivered(event.key, route.name):
@@ -86,12 +118,39 @@ async def deliver(
         try:
             await route.send(event)
         except RouteError as exc:
-            failed.append(route.name)
-            logger.warning(
-                "route %s failed for %s: %s", route.name, event.key, exc
-            )
+            exc.route = route.name
+            count = store.record_failure(event.key, route.name)
+            if exc.kind == "message" and count >= GIVE_UP_AFTER:
+                await _give_up(event, route.name, count, alert, store, given_up)
+            else:
+                failed.append(route.name)
+                errors.append(exc)
+                logger.warning(
+                    "route %s failed for %s: %s", route.name, event.key, exc
+                )
         else:
             store.mark_delivered(event.key, route.name, event.page_id)
+            store.clear_failure(event.key, route.name)
             sent.append(route.name)
 
-    return DeliveryResult(tuple(sent), tuple(skipped), tuple(failed))
+    return DeliveryResult(
+        tuple(sent), tuple(skipped), tuple(failed), tuple(given_up), tuple(errors)
+    )
+
+
+async def _give_up(
+    event: Event,
+    route_name: str,
+    count: int,
+    alert: Alert | None,
+    store: SeenStore,
+    given_up: list[str],
+) -> None:
+    """Stop trying one message on one route: mark it seen and say so once."""
+    store.mark_delivered(event.key, route_name, event.page_id)
+    given_up.append(route_name)
+    logger.warning(
+        "route %s: gave up on %s after %d refusals", route_name, event.key, count
+    )
+    if alert is not None:
+        await alert(_give_up_text(event, route_name))

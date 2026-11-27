@@ -12,7 +12,23 @@ class RouteError(Exception):
 
     The message names the route and the HTTP status or error kind, never the
     destination secret (a webhook URL contains its token).
+
+    ``kind`` says what the caller can do about it:
+
+    - ``message``: this message can never be posted, so retrying it is useless;
+    - ``route``: the route itself is broken (deleted webhook, wrong token),
+      which needs a person;
+    - ``temporary``: worth retrying later (rate limit, 5xx, connection error).
+
+    ``route`` holds the route name once :func:`delivery.deliver` saw the error,
+    so health alerts can name the route without parsing the message.
     """
+
+    route: str | None = None  # filled in by delivery.deliver
+
+    def __init__(self, message: str, kind: str = "temporary") -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 class Route(Protocol):

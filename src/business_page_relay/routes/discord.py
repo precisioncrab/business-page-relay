@@ -48,6 +48,8 @@ _MARKDOWN_CHARS = "\\*_~`|>#-[]"
 _MARKDOWN_RE = re.compile(
     r"(?<!\S)(https?://\S+)|([" + re.escape(_MARKDOWN_CHARS) + r"])"
 )
+# A 4xx that refuses this payload for good, as opposed to a broken route.
+_MESSAGE_STATUSES = frozenset({400, 413})
 
 
 def escape_markdown(text: str) -> str:
@@ -205,6 +207,16 @@ def _backoff_seconds(attempt: int) -> float:
     return float(2 ** (attempt - 1))
 
 
+def _kind_for_status(status: int) -> str:
+    """What a 4xx answer means: a bad message, or a broken route.
+
+    400 and 413 mean Discord refused this one payload, so sending it again can
+    never work. Every other 4xx (401, 403, 404, and the rest) means the webhook
+    itself is wrong or gone, which a person has to fix.
+    """
+    return "message" if status in _MESSAGE_STATUSES else "route"
+
+
 def _retry_after(response: httpx.Response) -> float:
     """Seconds Discord asked us to wait, from the body or the retry header."""
     try:
@@ -273,7 +285,8 @@ class DiscordWebhook:
                 if last:
                     raise RouteError(
                         f"route {self.name!r}: connection failed"
-                        f" after {attempt} attempts"
+                        f" after {attempt} attempts",
+                        kind="temporary",
                     ) from None
                 await self._sleep(_backoff_seconds(attempt))
                 continue
@@ -281,7 +294,8 @@ class DiscordWebhook:
                 # A read timeout may mean Discord posted it already; retrying
                 # could post the message twice, so fail instead.
                 raise RouteError(
-                    f"route {self.name!r}: request failed ({exc.__class__.__name__})"
+                    f"route {self.name!r}: request failed ({exc.__class__.__name__})",
+                    kind="temporary",
                 ) from None
 
             if 200 <= response.status_code < 300:
@@ -292,12 +306,14 @@ class DiscordWebhook:
                 if wait > MAX_RETRY_WAIT:
                     raise RouteError(
                         f"route {self.name!r}: Discord asked to wait"
-                        f" {wait:g} s (HTTP 429)"
+                        f" {wait:g} s (HTTP 429)",
+                        kind="temporary",
                     ) from None
                 if last:
                     raise RouteError(
                         f"route {self.name!r}: still rate limited"
-                        f" after {attempt} attempts (HTTP 429)"
+                        f" after {attempt} attempts (HTTP 429)",
+                        kind="temporary",
                     ) from None
                 await self._sleep(wait)
                 continue
@@ -306,17 +322,21 @@ class DiscordWebhook:
                 if last:
                     raise RouteError(
                         f"route {self.name!r}: Discord answered"
-                        f" HTTP {response.status_code} after {attempt} attempts"
+                        f" HTTP {response.status_code} after {attempt} attempts",
+                        kind="temporary",
                     ) from None
                 await self._sleep(_backoff_seconds(attempt))
                 continue
 
             # Any other 4xx means a bad payload or a deleted webhook: no retry.
             raise RouteError(
-                f"route {self.name!r}: Discord answered HTTP {response.status_code}"
+                f"route {self.name!r}: Discord answered HTTP {response.status_code}",
+                kind=_kind_for_status(response.status_code),
             ) from None
 
-        raise RouteError(f"route {self.name!r}: out of attempts") from None
+        raise RouteError(
+            f"route {self.name!r}: out of attempts", kind="temporary"
+        ) from None
 
 
 __all__ = [

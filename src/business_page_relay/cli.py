@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import signal
 import sys
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
 
 import httpx
 from pydantic import ValidationError
@@ -22,7 +25,10 @@ from business_page_relay.config import (
     load_environ,
 )
 from business_page_relay.relay import PollSummary, poll_once
+from business_page_relay.runner import HEARTBEAT_NAME, run_forever
 from business_page_relay.store import SeenStore
+
+logger = logging.getLogger(__name__)
 
 
 def _non_negative_int(value: str) -> int:
@@ -57,6 +63,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="on a Page's first run, send its newest N customer messages",
     )
     commands.add_parser("run", help="poll forever")
+    commands.add_parser(
+        "health", help="exit 0 when the run loop is alive (for Docker)"
+    )
     return parser
 
 
@@ -85,8 +94,121 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "once":
         return _once(settings, args.backfill)
 
-    print("no sources implemented yet")
+    if args.command == "run":
+        return _run(settings)
+
+    if args.command == "health":
+        return _health(settings)
+
+    raise AssertionError(f"unhandled command {args.command!r}")
+
+
+def _run(settings: Settings) -> int:
+    """Check the config, then poll until SIGTERM or Ctrl+C."""
+    try:
+        config = load_config(settings)
+        environ = load_environ()
+    except ConfigError as exc:
+        print(f"FAIL {exc}", file=sys.stderr)
+        return 2
+
+    results = check_config(config, environ)
+    for result in results:
+        if not result.ok:
+            print(f"FAIL {result.message}", file=sys.stderr)
+    if not all(result.ok for result in results):
+        return 1
+
+    sources = sum(len(page.sources) for page in config.pages)
+    logger.info("started: %d pages, %d sources", len(config.pages), sources)
+
+    store = SeenStore(settings.db_path)
+    try:
+        asyncio.run(
+            _serve(config, environ, store, settings.db_path.parent / HEARTBEAT_NAME)
+        )
+    except KeyboardInterrupt:
+        logger.info("stopped by Ctrl+C")
+    finally:
+        store.close()
     return 0
+
+
+async def _serve(
+    config: RelayConfig,
+    environ: Mapping[str, str],
+    store: SeenStore,
+    heartbeat_path: Path,
+) -> None:
+    """Run the loop, stopping cleanly on SIGTERM or SIGINT where supported."""
+    stop = asyncio.Event()
+    handled: list[int] = []
+    loop = asyncio.get_running_loop()
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(signum, stop.set)
+        except (NotImplementedError, RuntimeError, AttributeError, ValueError):
+            # Windows has no signal handlers for asyncio: Ctrl+C is a
+            # KeyboardInterrupt, which _run catches.
+            continue
+        handled.append(signum)
+
+    try:
+        async with httpx.AsyncClient() as client:
+            await run_forever(
+                config,
+                environ,
+                store,
+                client,
+                stop=stop,
+                heartbeat_path=heartbeat_path,
+            )
+    finally:
+        for signum in handled:
+            loop.remove_signal_handler(signum)
+
+
+def _health(settings: Settings) -> int:
+    """Exit 0 when the heartbeat file is recent enough for the poll interval."""
+    try:
+        config = load_config(settings)
+    except ConfigError as exc:
+        print(f"FAIL {exc}", file=sys.stderr)
+        return 1
+
+    path = settings.db_path.parent / HEARTBEAT_NAME
+    limit = 3 * config.poll_interval_seconds + 60
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        print(
+            f"FAIL no heartbeat file at {path}: has the relay started?",
+            file=sys.stderr,
+        )
+        return 1
+    except OSError as exc:
+        reason = exc.strerror or exc.__class__.__name__
+        print(f"FAIL cannot read {path}: {reason}", file=sys.stderr)
+        return 1
+
+    try:
+        stamp = datetime.fromisoformat(text)
+    except ValueError:
+        print(f"FAIL {path} does not hold a time", file=sys.stderr)
+        return 1
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+
+    age = (datetime.now(timezone.utc) - stamp).total_seconds()
+    if age <= limit:
+        print(f"OK   heartbeat is {max(age, 0):.0f}s old (limit {limit}s)")
+        return 0
+    print(
+        f"FAIL heartbeat is {age:.0f}s old, the limit is {limit}s:"
+        " is the relay still running?",
+        file=sys.stderr,
+    )
+    return 1
 
 
 def _once(settings: Settings, backfill: int) -> int:

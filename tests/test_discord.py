@@ -416,3 +416,48 @@ def test_emoji_alert_fits_when_counted_as_utf16() -> None:
     from business_page_relay.routes.discord import discord_len
 
     assert discord_len(format_alert("\U0001f95a" * 1500)) <= 2000
+
+
+# R4: every RouteError carries a kind, so the caller knows what to do about it.
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"),
+    [
+        (400, "message"),
+        (413, "message"),
+        (401, "route"),
+        (403, "route"),
+        (404, "route"),
+    ],
+)
+def test_a_client_error_carries_its_kind(status: int, kind: str) -> None:
+    """Test 1a: a refused payload is the message's fault, not the route's."""
+    webhook = webhook_for(Recorder([httpx.Response(status)]), [])
+
+    with pytest.raises(RouteError) as excinfo:
+        asyncio.run(webhook.send(make_event()))
+
+    assert excinfo.value.kind == kind
+    assert_clean_error(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [httpx.Response(500) for _ in range(3)],
+        [httpx.Response(429, json={"retry_after": 120})],
+        [httpx.ConnectError("no route") for _ in range(3)],
+        [httpx.ReadTimeout("slow")],
+    ],
+    ids=["server-error", "rate-limit", "connect-error", "read-timeout"],
+)
+def test_a_retryable_failure_carries_the_temporary_kind(steps: list[Any]) -> None:
+    """Test 1b: 5xx, a long rate limit, no connection and a slow read are temporary."""
+    webhook = webhook_for(Recorder(steps), [])
+
+    with pytest.raises(RouteError) as excinfo:
+        asyncio.run(webhook.send(make_event()))
+
+    assert excinfo.value.kind == "temporary"
+

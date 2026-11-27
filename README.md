@@ -5,8 +5,10 @@ Instagram accounts) to Discord, Telegram, XMPP or Matrix, so they show up in the
 chat app you already use, labeled with the Page's name and with a link that
 opens the conversation in Meta Business Suite.
 
-Early development. This build has the configuration loader, the event model, the
-SQLite seen-store and the command line; the pollers and routes come next.
+Early development. This build polls Messenger for one or more Pages on an
+interval, forwards each new message to a Discord webhook, retries what a route
+did not take, and alerts the alert routes when a token or a route stops working.
+Comment and Instagram sources come next.
 
 MIT licensed.
 
@@ -90,9 +92,105 @@ and never prints a secret.
 | Command | What it does |
 |---|---|
 | `business-page-relay check-config` | validate the YAML and the secrets it names |
-| `business-page-relay once` | poll once, send, then exit (not implemented yet) |
-| `business-page-relay run` | poll forever (not implemented yet) |
+| `business-page-relay once` | poll every source once, send, then exit |
+| `business-page-relay run` | poll forever, with backoff, alerts and a heartbeat |
+| `business-page-relay health` | exit 0 when the run loop is alive (for Docker) |
 | `business-page-relay --version` | print the version |
+
+`once` is for setup and for a look at what the next pass would do; `run` is what
+the container starts. The first `once` on a Page marks its current inbox as seen
+and sends nothing, so old conversations do not arrive as a burst. `--backfill N`
+sends that Page's newest N messages on its first run instead.
+
+## Install with Docker
+
+On a Linux host with Docker and the Compose plugin:
+
+```bash
+git clone <repository URL> business-page-relay
+cd business-page-relay
+mkdir data
+cp relay.example.yaml data/relay.yaml
+cp .env.example .env
+```
+
+Edit `data/relay.yaml` (Pages, routes, `alerts`) and `.env` (the secrets the YAML
+names). The container runs as uid 10001, so give it the data folder:
+
+```bash
+sudo chown 10001:10001 data
+```
+
+Build it, check it, take a first look, then start it:
+
+```bash
+docker compose build
+docker compose run --rm relay check-config
+docker compose run --rm relay once
+docker compose up -d
+docker compose logs -f
+```
+
+`check-config` exits 1 with a `FAIL` line when a secret is missing, and `run`
+does the same at startup, so a misconfigured container fails loudly instead of
+sitting there quietly.
+
+The container restarts unless stopped and writes two files to `data/`:
+
+- `relay.db`: SQLite, holding sent IDs, cursors, failure counts and alert state;
+- `heartbeat`: the time of the last cycle, which the healthcheck reads.
+
+Docker runs `business-page-relay health` every two minutes; it exits 0 when the
+heartbeat is younger than three poll intervals plus a minute, so `docker ps`
+shows a stuck loop as unhealthy. If the process itself exits,
+`restart: unless-stopped` starts it again.
+
+## Update
+
+```bash
+git pull
+docker compose build
+docker compose up -d
+```
+
+`data/` is outside the image, so the database and the config survive an update.
+
+## Alerts
+
+Alerts go to the routes named under `alerts.routes`, formatted like a message
+but with a `**Business Page Relay** · alert` header. Each one is sent once per
+outage, and a "works again" note follows when the outage is over. No alert
+carries a customer's name, a message text or a secret.
+
+| Alert | What it means |
+|---|---|
+| `Token for page '...' stopped working` | The Page token expired, was revoked or lost a permission. Renew it (below). Sent at once. |
+| `Meta has failed for page '...' for over 15 minutes` | Meta answered with an error or not at all. The relay keeps retrying with a growing pause. Sent after 15 minutes. |
+| `Route '...' is broken` | The webhook is deleted or wrong (Discord 401, 403 or 404). Fix or replace it. Sent at once. |
+| `Route '...' has failed for over 15 minutes` | The route keeps failing for a reason that may pass: 5xx, timeouts, rate limits. Sent after 15 minutes. |
+| `A Messenger message ... could not be posted ... and was skipped` | Discord refused one message for good (400 or 413), so the relay stopped retrying it after three tries. Open the inbox link in the alert to read it. Sent at once. |
+
+A failing route holds the cursor back, so retrying it catches up on what it
+missed. Only a message Discord refuses for good is skipped, and that keeps a
+single bad message from blocking the Page forever.
+
+## Renewing a token
+
+A Page token lasts about 60 days; the token alert is the reminder. This build
+needs `pages_show_list`, `pages_read_engagement` and `pages_messaging`.
+
+1. Open the Graph API Explorer, choose the app the relay uses, and pick
+   "User Token".
+2. Add the permissions above and press "Generate Access Token".
+3. Exchange that token for a long-lived one: `GET /oauth/access_token` with
+   `grant_type=fb_exchange_token`, the app ID and secret, and the token.
+4. `GET /me/accounts` now lists each Page with its own token; copy the one for
+   the Page that needs it.
+5. Put that token in `.env` next to the Page's `token_env` name, then run
+   `docker compose up -d` so the relay reads it.
+
+The next fetch of that Page clears the token problem and sends the "works again"
+note.
 
 ## Development
 

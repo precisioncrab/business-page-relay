@@ -107,6 +107,7 @@ class Harness:
         self.store = SeenStore(tmp_path / "relay.db")
         self.pages = graph_pages
         self.discord_status = discord_status
+        self.refuse: set[str] = set()  # message texts Discord rejects with 400
         self.requests: list[httpx.Request] = []
         self.posts: list[dict[str, Any]] = []
 
@@ -121,7 +122,10 @@ class Harness:
                 raise AssertionError(f"unexpected Graph request {key}")
             return httpx.Response(200, json=self.pages[key])
         assert request.url.host == "discord.example"
-        self.posts.append(json.loads(request.content))
+        post = json.loads(request.content)
+        self.posts.append(post)
+        if any(text in post["content"] for text in self.refuse):
+            return httpx.Response(400)
         return httpx.Response(self.discord_status)
 
     async def poll(self, config: RelayConfig, backfill: int = 0) -> PollSummary:
@@ -291,4 +295,29 @@ def test_logs_never_carry_customer_text_or_a_secret(
         assert "Any eggs today" not in line
         assert PAGE_TOKEN not in line
         assert "SECRET-TOKEN" not in line
+
+
+def test_a_message_refused_three_times_is_given_up_and_frees_the_cursor(
+    harness: Callable[..., Harness],
+) -> None:
+    """A 400 on one message: failed twice, given up the third time, cursor moves."""
+    h = harness({(CONVERSATIONS, None): TWO_NEW})
+    h.store.set_cursor(PAGE_ID, "messenger", CURSOR)
+    h.refuse = {"Do you have eggs?"}
+
+    first = h.run(make_config())
+    second = h.run(make_config())
+    third = h.run(make_config())
+
+    assert first == PollSummary(
+        pages=1, new=2, sent=1, skipped=0, failed=1, errors=0, given_up=0
+    )
+    assert second.failed == 1
+    assert second.given_up == 0
+    assert third.failed == 0
+    assert third.given_up == 1
+    assert h.store.delivered("messenger:m_100000000000020", "discord_farm")
+    assert h.cursor() == "2026-11-27T09:03:00+00:00"
+    assert len(h.posts) == 4  # three refusals and one accepted message
+
 

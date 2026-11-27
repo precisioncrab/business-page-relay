@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from pathlib import Path
 
 import httpx
@@ -265,4 +266,104 @@ def test_cli_quiets_the_http_loggers(
 
     assert logging.getLogger("httpx").level == logging.WARNING
     assert logging.getLogger("httpcore").level == logging.WARNING
+
+
+
+# R4: a poison message is given up on; a broken route is not.
+
+
+class AlertRecorder:
+    """The alert callable given to ``deliver``, recording the texts."""
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+
+    async def __call__(self, text: str) -> None:
+        self.texts.append(text)
+
+
+def refused(kind: str) -> RouteError:
+    return RouteError("route 'a': Discord answered HTTP 400", kind=kind)
+
+
+def test_a_message_three_refusals_old_is_given_up(tmp_path: Path) -> None:
+    """Test 6: after three "message" refusals it is skipped, alerted once."""
+    store = SeenStore(tmp_path / "relay.db")
+    event = make_event()
+    route = FakeRoute("a", error=refused("message"))
+    alerts = AlertRecorder()
+
+    first = asyncio.run(deliver(event, [route], store, alert=alerts))
+    second = asyncio.run(deliver(event, [route], store, alert=alerts))
+    third = asyncio.run(deliver(event, [route], store, alert=alerts))
+
+    assert first.failed == ("a",)
+    assert first.given_up == ()
+    assert second.failed == ("a",)
+    assert second.given_up == ()
+    assert third.failed == ()
+    assert third.given_up == ("a",)
+    assert third.errors == ()
+    assert store.delivered(event.key, "a")
+
+    assert len(alerts.texts) == 1
+    text = alerts.texts[0]
+    assert "could not be posted" in text
+    assert "Example Farm" in text
+    assert "Messenger" in text
+    assert event.link in text
+    assert "Test Customer" not in text
+    assert "Do you have eggs?" not in text
+    store.close()
+
+
+def test_a_temporary_failure_is_never_given_up(tmp_path: Path) -> None:
+    """Test 7: a retryable failure may last forever; the message still waits."""
+    store = SeenStore(tmp_path / "relay.db")
+    event = make_event()
+    route = FakeRoute("a", error=refused("temporary"))
+    alerts = AlertRecorder()
+
+    for _ in range(5):
+        result = asyncio.run(deliver(event, [route], store, alert=alerts))
+
+        assert result.failed == ("a",)
+        assert result.given_up == ()
+        assert len(result.errors) == 1
+
+    assert not store.delivered(event.key, "a")
+    assert alerts.texts == []
+    store.close()
+
+
+def test_a_success_clears_the_failure_count(tmp_path: Path) -> None:
+    """Test 8: two failures, a success, then two more: still not given up."""
+    store = SeenStore(tmp_path / "relay.db")
+    event = make_event()
+    route = FakeRoute("a", error=refused("message"))
+    alerts = AlertRecorder()
+
+    for _ in range(2):
+        asyncio.run(deliver(event, [route], store, alert=alerts))
+    route.error = None
+    assert asyncio.run(deliver(event, [route], store, alert=alerts)).sent == ("a",)
+
+    # Forget the mark, so the counter alone decides. Was it not cleared by the
+    # success, these two refusals would be the fourth and fifth, and give up.
+    route.error = refused("message")
+    connection = sqlite3.connect(tmp_path / "relay.db")
+    try:
+        with connection:
+            connection.execute("DELETE FROM deliveries WHERE route = ?", ("a",))
+    finally:
+        connection.close()
+
+    for _ in range(2):
+        result = asyncio.run(deliver(event, [route], store, alert=alerts))
+
+        assert result.failed == ("a",)
+        assert result.given_up == ()
+
+    assert alerts.texts == []
+    store.close()
 

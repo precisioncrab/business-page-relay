@@ -1,0 +1,14 @@
+services:
+  relay:
+    build: .
+    image: business-page-relay:local
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "business-page-relay", "health"]
+      interval: 2m
+      timeout: 10s
+      retries: 3
+      start_period: 2m
