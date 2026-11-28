@@ -53,7 +53,7 @@ class SourceOutcome:
     given_up: int
     error: Exception | None  # the GraphError or ConfigError, if the poll raised
     route_errors: tuple[RouteError, ...]  # one per failed delivery, in order
-    routes_ok: tuple[str, ...] = ()  # routes that sent or skipped, once each
+    routes_ok: tuple[str, ...] = ()  # routes that sent and never failed, once each
 
 
 def source_for(
@@ -109,7 +109,6 @@ async def poll_source(
         given_up += len(outcome.given_up)
         route_errors.extend(outcome.errors)
         routes_ok.extend(outcome.sent)
-        routes_ok.extend(outcome.skipped)
 
     if result.cursor is not None and failed == 0:
         store.set_cursor(page.id, source.name, result.cursor)
@@ -134,8 +133,20 @@ async def poll_source(
         given_up,
         None,
         tuple(route_errors),
-        tuple(dict.fromkeys(routes_ok)),
+        _routes_that_worked(routes_ok, route_errors),
     )
+
+
+def _routes_that_worked(
+    sent: list[str], errors: list[RouteError]
+) -> tuple[str, ...]:
+    """Routes that took a message this pass and refused none, once each.
+
+    A skip is no evidence: it means the route took that message on an earlier
+    pass, and a route that is broken now still skips old messages.
+    """
+    failed = {error.route for error in errors}
+    return tuple(name for name in dict.fromkeys(sent) if name not in failed)
 
 
 async def poll_once(

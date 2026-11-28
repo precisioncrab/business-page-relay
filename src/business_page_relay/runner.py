@@ -240,11 +240,16 @@ async def _one_cycle(
 
 
 def _next_delay(jobs: list[_Job], interval: int, now: datetime) -> float:
-    """Seconds until the earliest next poll, or one poll interval with no jobs."""
+    """Seconds until the earliest next poll, but never more than one interval.
+
+    The loop wakes at least once per poll interval even when every source is
+    waiting out a token or Meta backoff (up to 900 s), so the heartbeat file
+    stays younger than the ``health`` limit of 3 intervals plus 60 s.
+    """
     if not jobs:
         return float(interval)
     delay = min((job.next_poll_at - now).total_seconds() for job in jobs)
-    return max(MIN_SLEEP_SECONDS, delay)
+    return max(MIN_SLEEP_SECONDS, min(delay, float(interval)))
 
 
 async def _wait(
@@ -317,7 +322,8 @@ async def run_forever(
             _write_heartbeat(heartbeat_path, clock())
 
         cycles += 1
-        logger.info(
+        log = logger.info if counts.polls else logger.debug
+        log(
             "cycle %d: %d polls, %d new, %d sent, %d skipped, %d failed,"
             " %d given up, %d errors",
             cycles,

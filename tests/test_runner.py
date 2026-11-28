@@ -30,6 +30,8 @@ PAGE_TOKEN = "PAGE-SECRET"
 SHOP_TOKEN = "OTHER-SECRET"
 WEBHOOK_ENV = "DISCORD_WEBHOOK_FARM"
 WEBHOOK_URL = "https://discord.example/api/webhooks/1/SECRET-TOKEN"
+ALERT_WEBHOOK_ENV = "DISCORD_WEBHOOK_ALERTS"
+ALERT_WEBHOOK_URL = "https://discord.example/api/webhooks/2/ALERT-TOKEN"
 FARM = "100000000000001"
 SHOP = "100000000000002"
 CURSOR = "2026-11-27T09:00:00+00:00"
@@ -39,6 +41,7 @@ ENVIRON = {
     TOKEN_ENV: PAGE_TOKEN,
     SHOP_TOKEN_ENV: SHOP_TOKEN,
     WEBHOOK_ENV: WEBHOOK_URL,
+    ALERT_WEBHOOK_ENV: ALERT_WEBHOOK_URL,
 }
 
 Reply = Callable[[], httpx.Response]
@@ -75,6 +78,25 @@ def make_config(
                 "discord_farm": {"type": "discord", "webhook_env": WEBHOOK_ENV}
             },
             "alerts": {"routes": ["discord_farm"]},
+        }
+    )
+
+
+def config_with_alert_route() -> RelayConfig:
+    """Messages go to discord_farm, alerts to a separate discord_alerts."""
+    return RelayConfig.model_validate(
+        {
+            "graph_api_version": "v26.0",
+            "poll_interval_seconds": 60,
+            "pages": [farm_page()],
+            "routes": {
+                "discord_farm": {"type": "discord", "webhook_env": WEBHOOK_ENV},
+                "discord_alerts": {
+                    "type": "discord",
+                    "webhook_env": ALERT_WEBHOOK_ENV,
+                },
+            },
+            "alerts": {"routes": ["discord_alerts"]},
         }
     )
 
@@ -163,6 +185,7 @@ class Harness:
         self.heartbeat = tmp_path / "state" / "heartbeat"
         self.graph: dict[str, Reply] = {}
         self.discord_status = 200
+        self.alert_route_status = 200  # the separate alerts webhook, if used
         self.polled: list[tuple[str, datetime]] = []
         self.posts: list[tuple[datetime, dict[str, Any]]] = []
         self.sleeps: list[float] = []
@@ -176,6 +199,8 @@ class Harness:
             return replies(inbox())() if reply is None else reply()
         assert request.url.host == "discord.example"
         self.posts.append((self.clock.now, json.loads(request.content)))
+        if request.url.path.startswith("/api/webhooks/2/"):
+            return httpx.Response(self.alert_route_status)
         return httpx.Response(self.discord_status)
 
     async def sleep(self, seconds: float) -> None:
@@ -276,9 +301,11 @@ def test_a_broken_token_alerts_once_and_a_fixed_one_says_works_again(
     h = harness()
     h.graph[FARM] = graph_error(400, 190)
 
-    h.run(make_config(), max_cycles=2)
+    # The loop wakes every 60 s for the heartbeat; cycle 16 (900 s) is the retry.
+    h.run(make_config(), max_cycles=16)
 
-    # The second cycle is the 900 s retry, so it fails again and says nothing new.
+    # The retry fails again and says nothing new.
+    assert len(h.polled) == 2
     assert h.polled[1][1] - h.polled[0][1] == timedelta(seconds=900)
     assert h.cursor() is None
     alerts = h.alert_texts()
@@ -305,11 +332,12 @@ def test_a_meta_outage_backs_off_and_alerts_after_fifteen_minutes(
     start = h.clock.now
     h.graph[FARM] = status_only(503)
 
-    h.run(make_config(), max_cycles=5)
+    # One cycle per 60 s wake-up: 0 to 1740 s is 30 cycles.
+    h.run(make_config(), max_cycles=30)
 
     offsets = [int((when - start).total_seconds()) for _, when in h.polled]
     assert offsets == [0, 120, 360, 840, 1740]
-    assert h.sleeps == [120.0, 240.0, 480.0, 900.0]
+    assert h.sleeps == [60.0] * 29
     assert h.cursor() is None
 
     alerts = h.alert_texts()
@@ -353,6 +381,63 @@ def test_a_broken_discord_route_keeps_the_loop_alive(
     assert h.store.problem("route:discord_farm") is None
     # Nobody heard about the outage, so no "works again" note is due.
     assert len(h.alert_texts()) == 2
+
+
+def test_a_skipped_message_does_not_close_a_broken_route(
+    harness: Callable[[], Harness],
+) -> None:
+    """Review fix: a message delivered earlier is skipped, not proof the route works.
+
+    The first message reached the route before; the second gets a 404. The source
+    returns both again on every pass (the cursor cannot move), so counting the
+    skip as "the route worked" would send "broken" and "works again" every minute.
+    """
+    h = harness()
+    h.graph[FARM] = replies(
+        inbox(
+            message("m_100000000000020", AT_CURSOR, "Do you have eggs?"),
+            message("m_100000000000021", "2026-11-27T09:03:00+00:00", "Any milk?"),
+        )
+    )
+    h.seed_cursor()
+    h.store.mark_delivered("messenger:m_100000000000020", "discord_farm", FARM)
+    h.discord_status = 404
+
+    h.run(config_with_alert_route(), max_cycles=3)
+
+    alerts = [plain(text) for text in h.alert_texts()]
+    assert len(alerts) == 1
+    assert "Route 'discord_farm' is broken" in alerts[0]
+    problem = h.store.problem("route:discord_farm")
+    assert problem is not None
+    assert problem[1] is True
+
+    h.discord_status = 200
+    h.run(config_with_alert_route(), max_cycles=1)
+
+    alerts = [plain(text) for text in h.alert_texts()]
+    assert len(alerts) == 2
+    assert "Route 'discord_farm' works again." in alerts[1]
+    assert h.store.problem("route:discord_farm") is None
+
+
+def test_the_heartbeat_stays_fresh_while_every_source_waits(
+    harness: Callable[[], Harness],
+) -> None:
+    """Review fix: a 900 s token wait must not let the heartbeat go stale.
+
+    ``health`` fails after 3 * interval + 60 s, so the loop wakes at least once
+    per poll interval to refresh the file even when nothing is due.
+    """
+    h = harness()
+    h.graph[FARM] = graph_error(400, 190)
+
+    h.run(make_config(), max_cycles=5)
+
+    assert len(h.polled) == 1
+    assert max(h.sleeps) <= 60.0
+    stamp = datetime.fromisoformat(h.heartbeat.read_text(encoding="utf-8"))
+    assert stamp == h.clock.now
 
 
 def test_one_broken_page_does_not_stop_the_other(

@@ -158,3 +158,19 @@ def test_a_sent_alert_survives_a_restart(tmp_path: Path) -> None:
         )
 
     assert second.texts == []
+
+
+def test_the_grace_is_measured_with_the_injected_clock(tmp_path: Path) -> None:
+    """Review fix: the problem is stamped with Health's clock, not the real one."""
+    clock = Clock()
+    clock.now = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    store = SeenStore(tmp_path / "relay.db")
+    route = AlertRoute("discord_farm")
+    health = Health(store, [route], clock)
+
+    asyncio.run(health.problem(BROKEN, "broken", immediate=False))
+    clock.advance(901)
+    asyncio.run(health.problem(BROKEN, "broken", immediate=False))
+
+    assert route.texts == ["broken"]
+    store.close()

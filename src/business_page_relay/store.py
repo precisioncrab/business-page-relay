@@ -138,16 +138,21 @@ class SeenStore:
                 "DELETE FROM failures WHERE key = ? AND route = ?", (key, route)
             )
 
-    def open_problem(self, name: str) -> datetime:
+    def open_problem(self, name: str, now: datetime | None = None) -> datetime:
         """Note that a problem is open; return when it started.
 
         Calling this again keeps the first ``since``, so the grace period is
-        measured from the first failure, not from the last one.
+        measured from the first failure, not from the last one. ``now`` lets
+        the caller stamp it with the same clock it measures the grace with.
         """
+        if now is None:
+            since = _utc_now_iso()
+        else:
+            since = now.astimezone(timezone.utc).isoformat()
         with self._db:
             self._db.execute(
                 "INSERT OR IGNORE INTO alerts (name, since, sent) VALUES (?, ?, 0)",
-                (name, _utc_now_iso()),
+                (name, since),
             )
             row = self._db.execute(
                 "SELECT since FROM alerts WHERE name = ?", (name,)

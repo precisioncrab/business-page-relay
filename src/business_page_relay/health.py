@@ -45,7 +45,7 @@ class Health:
         alert route never raises into the poll loop; the alert is tried again
         on the next call.
         """
-        self._store.open_problem(name)
+        self._store.open_problem(name, self._clock())
         state = self._store.problem(name)
         if state is None:
             return
